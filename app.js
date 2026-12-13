@@ -1,4 +1,5 @@
 import { firebaseConfig } from './config.js';
+import { LOCAL_KEY, BACKUP_KEY, emptyData, parseLocal, planImport } from './dati.js';
 
 /* ========== utilità ========== */
 const $ = (s, el = document) => el.querySelector(s);
@@ -121,16 +122,28 @@ const monthTx = (ym = S.ym) => S.tx.filter(t => inScope(t) && (t.date || '').sta
 
 /* ========== archivio: locale ========== */
 function localStore() {
-  const KEY = 'cassa:data';
-  const save = () => localStorage.setItem(KEY, JSON.stringify({ tx: S.tx, rec: S.rec, debt: S.debt, settings: S.settings }));
+  let doc = emptyData(), locked = false;
+  const save = () => {
+    if (locked) throw new Error('Dati non leggibili: per sicurezza non salvo nulla.');
+    localStorage.setItem(LOCAL_KEY, JSON.stringify({ ...doc, tx: S.tx, rec: S.rec, debt: S.debt, settings: S.settings }));
+  };
+  const load = () => {
+    let raw = null, r;
+    try { raw = localStorage.getItem(LOCAL_KEY); r = parseLocal(raw); } catch { r = { ok: false }; }
+    locked = !r.ok;
+    if (locked) { S.fatal = 'Non riesco a leggere i dati salvati su questo dispositivo. Non li ho toccati.'; return render(); }
+    doc = r.data;
+    // prima di convertire un formato vecchio se ne tiene una copia
+    if (raw && r.from < doc.schema) try { localStorage.setItem(BACKUP_KEY, raw); } catch { /* spazio pieno */ }
+    S.tx = doc.tx; S.rec = doc.rec; S.debt = doc.debt; S.settings = doc.settings;
+    render();
+  };
   return {
     kind: 'local',
     start() {
-      let d = {};
-      try { d = JSON.parse(localStorage.getItem(KEY)) || {}; } catch { /* dati illeggibili */ }
-      S.tx = d.tx || []; S.rec = d.rec || []; S.debt = d.debt || [];
-      S.settings = { budgets: {}, ...(d.settings || {}) };
-      render();
+      load();
+      // un'altra scheda ha salvato: si rileggono i dati invece di sovrascriverli
+      window.addEventListener('storage', e => { if (e.key === LOCAL_KEY) load(); });
     },
     async add(col, obj, id = newId()) { S[col].push({ ...obj, id }); save(); render(); },
     async update(col, id, patch) {
@@ -235,7 +248,7 @@ async function firebaseStore() {
           watch('settings', F.doc(db, 'users', uid, 'meta', 'settings'), snap => { S.settings = { budgets: {}, ...(snap.data() || {}) }; });
         } else {
           uid = null; S.tx = []; S.rec = []; S.debt = []; S.settings = { budgets: {} }; S.authMode = 'in';
-          closeSheet();
+          closeSheet(); closeWheel(false);
         }
         render();
       });
@@ -243,7 +256,7 @@ async function firebaseStore() {
     add: async (col, obj, id = newId()) => { need(); return F.setDoc(F.doc(db, 'users', uid, col, id), obj); },
     update: async (col, id, patch) => { need(); return F.updateDoc(F.doc(db, 'users', uid, col, id), patch); },
     remove: async (col, id) => { need(); return F.deleteDoc(F.doc(db, 'users', uid, col, id)); },
-    saveSettings: async p => { need(); return F.setDoc(F.doc(db, 'users', uid, 'meta', 'settings'), { ...S.settings, ...p }); },
+    saveSettings: async p => { need(); return F.setDoc(F.doc(db, 'users', uid, 'meta', 'settings'), p, { mergeFields: Object.keys(p) }); },
     logout: () => Au.signOut(auth)
   };
 }
@@ -308,9 +321,31 @@ function quickAnalysis(tx) {
   return `<div class="qa">${cols.filter(c => c.length).map(c => `<div class="qa-col">${c.map(tile).join('')}</div>`).join('')}</div>`;
 }
 
+const HERO = {
+  bal: { label: 'Saldo del mese', short: 'Saldo' },
+  in: { label: 'Entrate del mese', short: 'Entrate' },
+  out: { label: 'Uscite del mese', short: 'Uscite' }
+};
+const HERO_KEYS = Object.keys(HERO);
+const heroKey = () => (HERO[S.settings.home?.hero] ? S.settings.home.hero : 'bal');
+const monthTotals = () => {
+  const tx = monthTx(), inc = sum(tx.filter(t => t.type === 'in')), out = sum(tx.filter(t => t.type === 'out'));
+  return { bal: inc - out, in: inc, out };
+};
+const fit = v => `style="--n:${eur(v).length}"`;
+
+function heroHTML() {
+  const v = monthTotals(), main = heroKey(), rest = HERO_KEYS.filter(k => k !== main);
+  const cls = k => k === 'bal' ? (v.bal < 0 ? 'neg' : '') : k;
+  return `<section class="hero card" data-hold tabindex="0" aria-label="${HERO[main].label}: ${eur(v[main])}. Tieni premuto per personalizzare">
+    <small>${HERO[main].label}</small><span class="grip" aria-hidden="true">•••</span>
+    <div class="big ${cls(main)}" ${fit(v[main])}>${cu(v[main], 'eur', '', 100)}</div>
+    <div class="split">${rest.map((k, i) => `<div><small>${HERO[k].short}</small><b class="${cls(k)}">${cu(v[k], 'eur', '', 250 + i * 100)}</b></div>`).join('')}</div>
+  </section>`;
+}
+
 function homeView() {
   const tx = monthTx();
-  const inc = sum(tx.filter(t => t.type === 'in')), out = sum(tx.filter(t => t.type === 'out')), bal = inc - out;
   const due = S.ym === curYM() ? dueList() : [];
   const t0 = todayISO();
   const open = S.debt.filter(d => !d.settled);
@@ -318,11 +353,7 @@ function homeView() {
   const dbt = open.filter(d => d.dir === 'debt').reduce((s, d) => s + rem(d), 0);
   const recent = tx.slice().sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 5);
   return `${monthNav()}
-  <section class="hero card">
-    <small>Saldo del mese</small>
-    <div class="big ${bal < 0 ? 'neg' : ''}">${cu(bal, 'eur', '', 100)}</div>
-    <div class="split"><div><small>Entrate</small><b class="in">${cu(inc, 'eur', '', 250)}</b></div><div><small>Uscite</small><b class="out">${cu(out, 'eur', '', 350)}</b></div></div>
-  </section>
+  ${heroHTML()}
   ${due.length ? `<h3>Da pagare questo mese</h3><div class="card list">${due.map(x => {
     const diff = daysBetween(t0, x.due);
     const when = diff < 0 ? 'scaduto' : diff === 0 ? 'oggi' : diff === 1 ? 'domani' : `tra ${diff} giorni`;
@@ -575,6 +606,115 @@ function render() {
   animateNumbers(enter);
   window.scrollTo(0, enter ? 0 : y);
   if (focused) { const q = $('#q'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+}
+
+/* ========== rotella di personalizzazione (pressione prolungata) ========== */
+const W = { open: false, pos: 0, drag: null, from: null };
+const mod = (n, m) => ((n % m) + m) % m;
+const STEP = 21; // gradi tra una voce e l'altra
+
+function openWheel() {
+  if (W.open) return;
+  W.open = true; W.pos = HERO_KEYS.indexOf(heroKey()); W.from = document.activeElement;
+  const el = $('#wheel');
+  el.innerHTML = `<div class="wstage" role="listbox" aria-label="Cosa mettere in primo piano" tabindex="0"></div>
+    <p class="whead">In primo piano</p>
+    <div class="wfoot"><button class="btn" data-wheel="cancel">Annulla</button><button class="btn primary" data-wheel="ok">Conferma</button></div>`;
+  el.classList.add('open'); document.body.classList.add('lock');
+  const v = monthTotals(), stage = $('.wstage', el);
+  // le tre voci si ripetono lungo l'arco, così la rotella gira senza fine
+  for (let i = -6; i <= 6; i++) stage.insertAdjacentHTML('beforeend', `<i class="wtick"></i><span class="wlab"></span><div class="wit" role="option"></div>`);
+  W.values = v;
+  drawWheel(); stage.focus();
+}
+function drawWheel() {
+  const stage = $('#wheel .wstage'); if (!stage) return;
+  const w = stage.clientWidth, cy = stage.clientHeight / 2, R = Math.min(330, Math.max(250, cy * .82));
+  const cx = Math.min(w, 560) * .06 + R + Math.max(0, (w - 560) / 2) + 40;
+  const ticks = stage.querySelectorAll('.wtick'), labs = stage.querySelectorAll('.wlab'), items = stage.querySelectorAll('.wit');
+  const base = Math.round(W.pos);
+  const place = (el, r, deg, o) => {
+    const a = deg * Math.PI / 180;
+    el.style.transform = `translate(${cx - r * Math.cos(a)}px,${cy + r * Math.sin(a)}px) translate(-50%,-50%) rotate(${-deg}deg)`;
+    el.style.opacity = o;
+  };
+  items.forEach((it, n) => {
+    const i = base + n - 6, k = HERO_KEYS[mod(i, 3)], deg = (i - W.pos) * STEP, far = Math.abs(i - W.pos);
+    const o = Math.max(0, 1 - far * .24), on = i === base;
+    if (it.dataset.k !== k) { it.dataset.k = k; it.innerHTML = `<b>${HERO[k].short}</b><small>${eur(W.values[k])}</small>`; labs[n].textContent = HERO[k].short; }
+    it.dataset.i = i; it.classList.toggle('on', on); it.setAttribute('aria-selected', on);
+    place(it, R - 125, deg, o); place(labs[n], R + 12, deg, far < .5 ? 0 : o * .8); place(ticks[n], R - 24, deg + STEP / 2, o * .7);
+    labs[n].classList.toggle('on', on);
+  });
+}
+let wheelAnim = 0;
+function spinTo(target) {
+  cancelAnimationFrame(wheelAnim);
+  if (RM) { W.pos = target; return drawWheel(); }
+  const from = W.pos, t0 = performance.now();
+  const step = now => {
+    const t = Math.min(1, (now - t0) / 320);
+    W.pos = from + (target - from) * ease(t); drawWheel();
+    if (t < 1 && W.open) wheelAnim = requestAnimationFrame(step);
+  };
+  wheelAnim = requestAnimationFrame(step);
+}
+function closeWheel(save) {
+  if (!W.open) return;
+  cancelAnimationFrame(wheelAnim);
+  const hero = HERO_KEYS[mod(Math.round(W.pos), 3)];
+  W.open = false; W.drag = null;
+  $('#wheel').classList.remove('open'); $('#wheel').innerHTML = ''; document.body.classList.remove('lock');
+  if (save && hero !== heroKey()) run(store.saveSettings({ home: { ...(S.settings.home || {}), hero } }));
+  $('#app .hero[data-hold]')?.focus({ preventScroll: true });
+}
+
+{
+  let hold = null;
+  const cancel = () => { if (!hold) return; clearTimeout(hold.t); hold.el.classList.remove('holding'); hold = null; };
+  document.addEventListener('pointerdown', e => {
+    const el = e.target.closest('[data-hold]'); if (!el || e.button !== 0) return;
+    cancel(); el.classList.add('holding');
+    hold = { el, x: e.clientX, y: e.clientY, t: setTimeout(() => { cancel(); navigator.vibrate?.(12); openWheel(); }, 600) };
+  });
+  document.addEventListener('pointermove', e => { if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 10) cancel(); });
+  for (const ev of ['pointerup', 'pointercancel', 'scroll']) document.addEventListener(ev, cancel, { passive: true });
+  // tasto destro su Mac, Invio da tastiera
+  document.addEventListener('contextmenu', e => { if (e.target.closest('[data-hold],#wheel')) { e.preventDefault(); if (e.target.closest('[data-hold]')) { cancel(); openWheel(); } } });
+
+  const wheel = $('#wheel');
+  wheel.addEventListener('pointerdown', e => {
+    if (!e.target.closest('.wstage')) return;
+    cancelAnimationFrame(wheelAnim);
+    wheel.setPointerCapture(e.pointerId);
+    W.drag = { y: e.clientY, pos: W.pos, moved: false, item: e.target.closest('.wit') };
+  });
+  wheel.addEventListener('pointermove', e => {
+    if (!W.drag) return;
+    const dy = e.clientY - W.drag.y;
+    if (Math.abs(dy) > 6) W.drag.moved = true;
+    W.pos = W.drag.pos - dy / 80; drawWheel();
+  });
+  const release = () => {
+    if (!W.drag) return;
+    const { moved, item } = W.drag; W.drag = null;
+    spinTo(!moved && item ? +item.dataset.i : Math.round(W.pos));
+  };
+  wheel.addEventListener('pointerup', release);
+  wheel.addEventListener('pointercancel', release);
+  wheel.addEventListener('click', e => { const b = e.target.closest('[data-wheel]'); if (b) closeWheel(b.dataset.wheel === 'ok'); });
+  let acc = 0;
+  wheel.addEventListener('wheel', e => {
+    e.preventDefault(); acc += e.deltaY;
+    if (Math.abs(acc) >= 40) { spinTo(Math.round(W.pos) + Math.sign(acc)); acc = 0; }
+  }, { passive: false });
+  document.addEventListener('keydown', e => {
+    if (!W.open) { if (e.key === 'Enter' && e.target.matches?.('[data-hold]')) { e.preventDefault(); openWheel(); } return; }
+    if (e.key === 'Escape') closeWheel(false);
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); spinTo(Math.round(W.pos) + (e.key === 'ArrowDown' ? 1 : -1)); }
+    else if (e.key === 'Enter' && e.target.closest('.wstage')) closeWheel(true);
+  });
+  window.addEventListener('resize', () => W.open && drawWheel());
 }
 
 /* ========== fogli (modali) ========== */
@@ -850,7 +990,7 @@ function settingsSheet() {
     <div class="card list">
       <button class="item" data-act="export-csv"><span class="mid"><b>Esporta movimenti (CSV)</b><small>Si apre con Excel o Numbers</small></span></button>
       <button class="item" data-act="export-json"><span class="mid"><b>Backup completo (JSON)</b><small>Movimenti, ricorrenti, debiti e budget</small></span></button>
-      <label class="item" style="cursor:pointer"><span class="mid"><b>Ripristina da backup</b><small>Aggiunge i dati del file a quelli esistenti</small></span><input type="file" id="imp" accept=".json,application/json" hidden></label>
+      <label class="item" style="cursor:pointer"><span class="mid"><b>Ripristina da backup</b><small>Aggiunge solo ciò che manca, non sovrascrive</small></span><input type="file" id="imp" accept=".json,application/json" hidden></label>
     </div>
     ${cloud ? `<div class="actions"><button class="btn" data-act="diag" style="flex:1">Controlla connessione</button></div><div id="diag2" class="diag"></div>
       <div class="actions" style="margin-top:10px"><button class="btn" data-act="logout" style="flex:1">Esci dall'account</button></div>
@@ -890,12 +1030,10 @@ function exportJSON() {
 async function importJSON(e) {
   const file = e.target.files[0]; if (!file) return;
   try {
-    const d = JSON.parse(await file.text()); let n = 0;
-    for (const col of ['tx', 'rec', 'debt']) for (const it of (Array.isArray(d[col]) ? d[col] : [])) {
-      const { id, ...rest } = it; run(store.add(col, rest, id || undefined)); n++;
-    }
-    if (d.settings && typeof d.settings === 'object') run(store.saveSettings(d.settings));
-    closeSheet(); toast(`Importati ${n} elementi`);
+    const plan = planImport(S, JSON.parse(await file.text()));
+    for (const x of plan.add) run(store.add(x.col, x.obj, x.id));
+    if (plan.settings) run(store.saveSettings(plan.settings));
+    closeSheet(); toast(`Importati ${plan.add.length} elementi${plan.skipped ? `, ${plan.skipped} già presenti` : ''}`);
   } catch { toast('File di backup non valido'); }
 }
 
